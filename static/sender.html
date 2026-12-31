@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>投屏控制台</title>
+<style>
+ body{font-family:system-ui,sans-serif;text-align:center;padding:40px;background:#f4f4f9}
+ .card{background:#fff;padding:30px;border-radius:10px;box-shadow:0 4px 6px rgba(0,0,0,.1);display:inline-block;max-width:520px}
+ button{padding:10px 20px;font-size:16px;cursor:pointer;background:#007bff;color:#fff;border:none;border-radius:5px;margin:10px}
+ button:disabled{background:#ccc;cursor:not-allowed}
+ select{padding:8px;font-size:14px;margin:5px}
+ #status{margin-top:18px;font-weight:bold;color:#333;white-space:pre-wrap}
+ #ice{margin-top:8px;color:#0a7;font-size:13px}
+ video{width:100%;max-width:420px;margin-top:18px;border-radius:5px;background:#000}
+ .fps-row{margin:14px 4px 4px;display:flex;align-items:center;gap:12px;text-align:left}
+ .fps-row label{white-space:nowrap;font-size:14px}
+ .fps-row input[type=range]{flex:1;accent-color:#4CAF50}
+ #fpsValue{font-weight:bold;color:#4CAF50;min-width:64px;text-align:right}
+ .brand{margin-top:22px;text-align:center;color:#888;font-size:12px;letter-spacing:1px;user-select:none}
+ .brand b{color:#4CAF50;font-weight:600}
+</style>
+</head>
+<body>
+<div class="card">
+ <h2>投屏控制台</h2>
+ <div>
+  <label>分辨率</label>
+  <select id="resolution">
+   <option value="3840x2160">4K (3840x2160)</option>
+   <option value="2560x1440">2K (2560x1440)</option>
+   <option value="1920x1080" selected>1080P (1920x1080)</option>
+   <option value="1280x720">720P (1280x720)</option>
+  </select>
+ </div>
+ <div class="fps-row">
+  <label>帧率</label>
+  <input type="range" id="fpsSlider" min="5" max="120" value="60" step="1">
+  <span id="fpsValue">60 FPS</span>
+ </div>
+ <button id="startBtn">开始投屏</button>
+ <button id="stopBtn" disabled>停止投屏</button>
+ <div id="status">状态：等待操作...</div>
+ <div id="ice"></div>
+ <video id="preview" autoplay muted playsinline></video>
+ <div class="brand">Screen Cast <b>By Shawn</b></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+// 安全上下文检测：媒体设备 API 仅在 https 或 localhost 下可用
+var _isLocal = ['localhost','127.0.0.1','[::1]'].indexOf(location.hostname) !== -1;
+var _safe = (window.isSecureContext === true) || _isLocal;
+function secureGuide(){
+ var host = location.hostname + (location.port ? (':'+location.port) : '');
+ return '浏览器禁止在非加密连接下捕获屏幕，导致 navigator.mediaDevices 不可用。\n\n' +
+ '请用以下任一方式打开【投屏端】后重试：\n' +
+ '① 本机直接用 http://localhost:8080 访问（最简单，本机无需任何设置）；\n' +
+ '② 或在本机 Edge 地址栏打开 edge://flags，搜索 \"Insecure origins treated as secure\"，\n' +
+ '   填入 http://' + host + ' 并设为 Enabled，重启浏览器后再访问；\n' +
+ '   （Chrome 同理，打开 chrome://flags 做相同设置）；\n' +
+ '③ 或给服务器配置 https:// 后访问。';
+}
+const status=$('status'), iceBox=$('ice');
+const fpsSlider=$('fpsSlider'), fpsValue=$('fpsValue');
+let localStream=null, ws=null; const pcs={};
+const rtcConfig={iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},
+ {urls:'stun:stun1.l.google.com:19302'}
+]};
+
+function log(...a){console.log('[SENDER]',...a);}
+function setS(t){status.textContent='状态：'+t;log(t);}
+
+// 滑块实时显示帧率，投屏中通过 applyConstraints 动态调整，无需重建连接
+fpsSlider.addEventListener('input', async e=>{
+ const fps=parseInt(e.target.value);
+ fpsValue.textContent=fps+' FPS';
+ if(!localStream) return;
+ const vt=localStream.getVideoTracks()[0];
+ if(!vt) return;
+ try{
+  await vt.applyConstraints({frameRate:{ideal:fps,max:fps}});
+  log('帧率已调整为',fps);
+ }catch(err){
+  fpsValue.textContent=fps+' FPS(未生效)';
+  log('applyConstraints 失败',err.message);
+ }
+});
+
+function connectWS(){
+ const p=location.protocol==='https:'?'wss':'ws';
+ ws=new WebSocket(`${p}://${location.host}/ws?role=sender`);
+ ws.onopen=()=>setS('已连接服务器，请点击开始投屏');
+ ws.onclose=()=>setS('与服务器断开连接');
+ ws.onerror=e=>log('ws error',e);
+ ws.onmessage=async ev=>{
+  let m; try{m=JSON.parse(ev.data);}catch(e){return;}
+  try{
+   if(m.type==='receiver_joined'){ await createPC(m.receiver_id); }
+   else if(m.type==='receiver_left'){ const pc=pcs[m.receiver_id]; if(pc){pc.close();delete pcs[m.receiver_id];} }
+   else if(m.type==='answer'){ const pc=pcs[m.from]; if(pc) await pc.setRemoteDescription(new RTCSessionDescription(m.data)); }
+   else if(m.type==='candidate'){ const pc=pcs[m.from]; if(pc) await pc.addIceCandidate(new RTCIceCandidate(m.data)).catch(()=>{}); }
+   else if(m.type==='error'){ setS(m.msg); }
+  }catch(e){ log('handle error', e); }
+ };
+}
+
+async function createPC(rid){
+ const pc=new RTCPeerConnection(rtcConfig);
+ pcs[rid]=pc;
+ pc.oniceconnectionstatechange=()=>{ iceBox.textContent='[接收端 '+rid.slice(0,4)+'] ICE: '+pc.iceConnectionState; log('ice',rid,pc.iceConnectionState); };
+ localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+ pc.onicecandidate=e=>{ if(e.candidate&&ws) ws.send(JSON.stringify({type:'candidate',target:rid,data:e.candidate})); };
+ const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+ if(ws) ws.send(JSON.stringify({type:'offer',target:rid,data:offer}));
+}
+
+$('startBtn').onclick=async()=>{
+ if(!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia){
+   if(!_safe){ alert(secureGuide()); setS('未启用屏幕捕获：当前为非安全连接(' + location.protocol + '//' + location.host + ')，请用 localhost 或按提示设置浏览器'); }
+   else{ alert('当前浏览器不支持屏幕捕获(getDisplayMedia)，请改用 Chrome 或 Edge 浏览器。'); }
+   return;
+ }
+ const wh=$('resolution').value.split('x').map(Number), w=wh[0], h=wh[1], f=parseInt(fpsSlider.value);
+ try{
+  localStream=await navigator.mediaDevices.getDisplayMedia({
+   video:{width:{ideal:w},height:{ideal:h},frameRate:{ideal:f}}, audio:true});
+  $('preview').srcObject=localStream;
+  try{ await localStream.getVideoTracks()[0].applyConstraints({width:{exact:w},height:{exact:h},frameRate:{exact:f}});}catch(e){log('applyConstraints 不支持精确值',e);}
+  $('startBtn').disabled=true; $('stopBtn').disabled=false;
+  connectWS();
+  localStream.getVideoTracks()[0].onended=()=>$('stopBtn').click();
+  setS('正在投屏...');
+ }catch(err){ alert('获取屏幕流失败: '+err.message); }
+};
+
+$('stopBtn').onclick=()=>{
+ if(localStream) localStream.getTracks().forEach(t=>t.stop());
+ localStream=null; if(ws) ws.close();
+ Object.values(pcs).forEach(pc=>pc.close()); for(const k in pcs) delete pcs[k];
+ $('preview').srcObject=null; $('startBtn').disabled=false; $('stopBtn').disabled=true;
+ setS('已停止投屏');
+};
+if(!_safe){ setS('当前为非安全连接(' + location.protocol + '//' + location.host + ')，屏幕捕获被禁用：请用 localhost 访问，或按下方 flags 方法开启'); }
+</script>
+</body>
+</html>

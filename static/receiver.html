@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>接收投屏</title>
+<style>
+ html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
+ #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;transition:transform .3s ease}
+ #wrap.force-landscape{transform:rotate(90deg);width:100vh;height:100vw;position:absolute;top:50%;left:50%;margin-top:-50vw;margin-left:-50vh}
+ video{width:100%;height:100%;object-fit:contain;background:#000}
+ #status{position:absolute;top:14px;left:50%;transform:translateX(-50%);color:#fff;font-size:15px;background:rgba(0,0,0,.55);padding:8px 14px;border-radius:6px;text-align:center;white-space:pre-wrap;max-width:90%}
+ #ice{position:absolute;bottom:12px;left:12px;color:#0f8;font-size:12px}
+ #tap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.7);color:#fff;font-size:22px;z-index:10}
+ #rotateBtn{position:fixed;bottom:20px;right:20px;z-index:9999;padding:10px 18px;background:rgba(0,0,0,.6);color:#fff;border:none;border-radius:8px;font-size:14px}
+</style>
+</head>
+<body>
+<div id="wrap">
+ <video id="video" playsinline muted></video>
+ <div id="status">正在连接服务器...</div>
+ <div id="ice"></div>
+ <div id="tap" style="display:none">点击屏幕开始显示投屏</div>
+</div>
+<button id="rotateBtn">横竖屏切换</button>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'), status=$('status'), iceBox=$('ice'), tap=$('tap'), wrap=$('wrap');
+let ws=null, pc=null, myId=null;
+const rtcConfig={iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},
+ {urls:'stun:stun1.l.google.com:19302'}
+]};
+function log(...a){console.log('[RECV]',...a);}
+function setS(t){status.textContent=t;log(t);}
+
+function connectWS(){
+ const p=location.protocol==='https:'?'wss':'ws';
+ ws=new WebSocket(`${p}://${location.host}/ws?role=receiver`);
+ ws.onopen=()=>setS('已连接服务器，等待投屏端开始...');
+ ws.onclose=()=>setS('与服务器断开连接（5秒后自动重连）');
+ ws.onerror=e=>log('ws error',e);
+ ws.onmessage=async ev=>{
+  let m; try{m=JSON.parse(ev.data);}catch(e){return;}
+  try{
+   if(m.type==='welcome'){ myId=m.you_id; }
+   else if(m.type==='wait_sender'){ setS('投屏端尚未开始，请稍候...'); }
+   else if(m.type==='sender_left'){ setS('投屏端已断开'); video.srcObject=null; }
+   else if(m.type==='offer'){ await handleOffer(m.data); }
+   else if(m.type==='candidate'){ if(pc) await pc.addIceCandidate(new RTCIceCandidate(m.data)).catch(()=>{}); }
+  }catch(e){ log('handle error', e); setS('处理信令出错: '+e.message); }
+ };
+}
+
+async function handleOffer(offer){
+ if(pc){ try{pc.close();}catch(e){} }
+ pc=new RTCPeerConnection(rtcConfig);
+ pc.oniceconnectionstatechange=()=>{ iceBox.textContent='ICE: '+(pc?pc.iceConnectionState:''); log('ice',pc.iceConnectionState); };
+ pc.ontrack=ev=>{
+   log('ontrack');
+   video.srcObject=ev.streams[0];
+   const tryPlay=()=>video.play().then(()=>{ status.style.display='none'; }).catch(()=>{});
+   tryPlay();
+   tap.style.display='flex';
+ };
+ pc.onicecandidate=e=>{ if(e.candidate&&ws) ws.send(JSON.stringify({type:'candidate',data:e.candidate})); };
+ await pc.setRemoteDescription(new RTCSessionDescription(offer));
+ const answer=await pc.createAnswer(); await pc.setLocalDescription(answer);
+ ws.send(JSON.stringify({type:'answer',data:answer}));
+}
+
+// 用户手势：点击屏幕 -> 取消静音并强制播放（解决移动端黑屏/无声）
+function onUserTap(){
+ tap.style.display='none';
+ video.muted=false;
+ if(video.srcObject) video.play().catch(e=>log('play blocked',e));
+}
+tap.addEventListener('click', onUserTap);
+video.addEventListener('click', onUserTap);
+
+// 横竖屏转换：CSS transform 旋转容器，宽高互换；纯视频观看无需关心触摸坐标
+let isLandscape=false;
+$('rotateBtn').addEventListener('click', ()=>{
+ isLandscape=!isLandscape;
+ if(isLandscape){ wrap.classList.add('force-landscape'); $('rotateBtn').textContent='切换竖屏'; }
+ else{ wrap.classList.remove('force-landscape'); $('rotateBtn').textContent='横竖屏切换'; }
+});
+
+connectWS();
+</script>
+</body>
+</html>
